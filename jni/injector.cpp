@@ -14,8 +14,7 @@
 #include <android/log.h>
 #include <elf.h>
 #include <sys/stat.h>
-
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "DC_INJECT", __VA_ARGS__)
+#include <signal.h>
 
 extern "C" {
     extern const unsigned char _binary_libaudiofx_so_start[];
@@ -31,14 +30,13 @@ void drop_so(const char* package) {
         f = fopen(path, "wb");
     }
     if (!f) {
-        LOGI("Failed to drop .so to app dir. Permission issue?");
+        printf("[-] Failed to drop .so to app dir. Permission issue?\n");
         return;
     }
     fwrite(_binary_libaudiofx_so_start, 1, _binary_libaudiofx_so_end - _binary_libaudiofx_so_start, f);
     fclose(f);
     
     char cmd[512];
-    // Permissions set karna
     sprintf(cmd, "/system/bin/chmod 777 %s", path);
     system(cmd);
     
@@ -46,14 +44,12 @@ void drop_so(const char* package) {
     char data_dir[256];
     sprintf(data_dir, "/data/data/%s", package);
     if (stat(data_dir, &st) == 0) {
-        // Owner set karna (Game ke UID me)
         sprintf(cmd, "/system/bin/chown %d:%d %s", st.st_uid, st.st_gid, path);
         system(cmd);
-        // SELinux context set karna
         sprintf(cmd, "/system/bin/chcon u:object_r:app_data_file:s0 %s", path);
         system(cmd);
     }
-    LOGI("Dropped .so to %s", path);
+    printf("[+] Dropped .so to %s\n", path);
 }
 
 int get_pid(const char* package) {
@@ -111,22 +107,24 @@ void inject_so(int pid, const char* lib_path) {
     struct iovec iov = { &regs, sizeof(regs) };
     int status;
 
-    if (ptrace(PTRACE_ATTACH, pid, 0, 0) < 0) { LOGI("Attach failed. SELinux block?"); return; }
+    if (ptrace(PTRACE_ATTACH, pid, 0, 0) < 0) { printf("[-] Attach failed. SELinux block?\n"); return; }
     waitpid(pid, &status, 0);
 
     ptrace(PTRACE_GETREGSET, pid, (void*)NT_PRSTATUS, &iov);
     struct user_pt_regs backup = regs;
+    struct iovec backup_iov = { &backup, sizeof(backup) };
 
     uintptr_t remote_dlopen = get_remote_func_addr(pid, "libdl.so", "dlopen");
     if (!remote_dlopen) remote_dlopen = get_remote_func_addr(pid, "libc.so", "dlopen");
     
     if (!remote_dlopen) {
-        LOGI("Failed to find remote dlopen");
+        printf("[-] Failed to find remote dlopen\n");
         ptrace(PTRACE_DETACH, pid, 0, 0);
         return;
     }
 
-    char *remote_path = (char *)(regs.sp - 256);
+    // Safe return address (BRK #0 to trap instead of crash)
+    char *remote_path = (char *)(regs.sp - 512);
     size_t len = strlen(lib_path) + 1;
     for (int i = 0; i < len; i += 8) {
         long val = 0;
@@ -135,19 +133,33 @@ void inject_so(int pid, const char* lib_path) {
         ptrace(PTRACE_POKEDATA, pid, remote_path + i, (void*)val);
     }
 
+    uint32_t brk_insn = 0xd4200000; // BRK #0
+    ptrace(PTRACE_POKEDATA, pid, (void*)((uintptr_t)remote_path - 128), (void*)brk_insn);
+
     regs.regs[0] = (uintptr_t)remote_path;
     regs.regs[1] = RTLD_NOW;
-    regs.regs[30] = 0;
+    regs.regs[30] = (uintptr_t)remote_path - 128; // Return to BRK
     regs.pc = remote_dlopen;
-    regs.sp = (uintptr_t)remote_path - 128;
+    regs.sp = (uintptr_t)remote_path - 256;
 
     ptrace(PTRACE_SETREGSET, pid, (void*)NT_PRSTATUS, &iov);
     ptrace(PTRACE_CONT, pid, 0, 0);
     waitpid(pid, &status, 0);
+    
+    if (WIFSTOPPED(status)) {
+        int sig = WSTOPSIG(status);
+        if (sig == SIGTRAP) {
+            printf("[+] Successfully returned from dlopen!\n");
+        } else if (sig == SIGSEGV) {
+            printf("[-] dlopen caused SIGSEGV (crash in .so constructor).\n");
+        } else {
+            printf("[?] Stopped with signal: %d\n", sig);
+        }
+    }
 
-    ptrace(PTRACE_SETREGSET, pid, (void*)NT_PRSTATUS, &backup);
+    ptrace(PTRACE_SETREGSET, pid, (void*)NT_PRSTATUS, &backup_iov);
     ptrace(PTRACE_DETACH, pid, 0, 0);
-    LOGI("Injection sequence finished.");
+    printf("[+] Injection sequence finished.\n");
 }
 
 int main(int argc, char** argv) {
@@ -158,10 +170,10 @@ int main(int argc, char** argv) {
     
     int pid = get_pid(argv[1]);
     if (pid == -1) {
-        printf("Game not running. Start the game first!\n");
+        printf("[-] Game not running. Start the game first!\n");
         return 1;
     }
-    LOGI("Found game PID: %d", pid);
+    printf("[+] Found game PID: %d\n", pid);
     
     drop_so(argv[1]);
     
@@ -172,6 +184,5 @@ int main(int argc, char** argv) {
     }
 
     inject_so(pid, target_lib);
-    printf("Done.\n");
     return 0;
 }
