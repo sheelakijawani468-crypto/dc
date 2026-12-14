@@ -1,4 +1,4 @@
-// dc_main.cpp — DontCrycheats OXIDE arm64, LD_PRELOAD, RVA-driven
+// dc_main.cpp — DontCrycheats OXIDE arm64 (Fixed Crash)
 #include <android/log.h>
 #include <android/native_window.h>
 #include <dlfcn.h>
@@ -548,12 +548,13 @@ static Hook g_swapHook;
 
 static void on_frame(EGLDisplay dpy, EGLSurface surf){
     if (!g_resolved){
+        if (!il2cpp_bootstrap()) return;
         if (!resolve_all()) return;
     }
     if (g_w == 0 || g_h == 0){
         EGLint w = 0, h = 0;
+                
         eglQuerySurface(dpy, surf, EGL_WIDTH, &w);
-      
         eglQuerySurface(dpy, surf, EGL_HEIGHT, &h);
         g_w = w; g_h = h;
     }
@@ -585,15 +586,11 @@ static EGLBoolean hook_swap(EGLDisplay dpy, EGLSurface surf){
 __attribute__((constructor))
 static void on_load(){
     load_cfg();
-    if (!il2cpp_bootstrap()){ LOGE("il2cpp preload missing, deferring"); }
-    if (!g_il2cpp_base) g_il2cpp_base = find_module_base("libil2cpp.so");
-    if (!g_unity_base)  g_unity_base  = find_module_base("libunity.so");
-    LOGI("loaded. il2cpp=%lx unity=%lx", (unsigned long)g_il2cpp_base, (unsigned long)g_unity_base);
+    LOGI("loaded. Waiting for game...");
     void* egl = dlopen("libEGL.so", RTLD_NOW);
     if (egl){
         void* swap = dlsym(egl, "eglSwapBuffers");
         g_real_swap = (fn_swap)swap;
         if (swap) install_hook(g_swapHook, swap, (void*)hook_swap);
     }
-    resolve_all();
 }
