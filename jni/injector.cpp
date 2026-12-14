@@ -22,12 +22,38 @@ extern "C" {
     extern const unsigned char _binary_libaudiofx_so_end[];
 }
 
-void drop_so() {
-    FILE *f = fopen("/data/local/tmp/DontCrycheats/libaudiofx.so", "wb");
-    if (!f) return;
+void drop_so(const char* package) {
+    char path[256];
+    sprintf(path, "/data/data/%s/cache/libaudiofx.so", package);
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        sprintf(path, "/data/data/%s/files/libaudiofx.so", package);
+        f = fopen(path, "wb");
+    }
+    if (!f) {
+        LOGI("Failed to drop .so to app dir. Permission issue?");
+        return;
+    }
     fwrite(_binary_libaudiofx_so_start, 1, _binary_libaudiofx_so_end - _binary_libaudiofx_so_start, f);
     fclose(f);
-    chmod("/data/local/tmp/DontCrycheats/libaudiofx.so", 0777);
+    
+    char cmd[512];
+    // Permissions set karna
+    sprintf(cmd, "/system/bin/chmod 777 %s", path);
+    system(cmd);
+    
+    struct stat st;
+    char data_dir[256];
+    sprintf(data_dir, "/data/data/%s", package);
+    if (stat(data_dir, &st) == 0) {
+        // Owner set karna (Game ke UID me)
+        sprintf(cmd, "/system/bin/chown %d:%d %s", st.st_uid, st.st_gid, path);
+        system(cmd);
+        // SELinux context set karna
+        sprintf(cmd, "/system/bin/chcon u:object_r:app_data_file:s0 %s", path);
+        system(cmd);
+    }
+    LOGI("Dropped .so to %s", path);
 }
 
 int get_pid(const char* package) {
@@ -42,8 +68,7 @@ int get_pid(const char* package) {
 }
 
 uintptr_t get_remote_func_addr(int pid, const char* lib_name, const char* func_name) {
-    char local_path[256];
-    sprintf(local_path, "/proc/self/maps");
+    char local_path[256] = "/proc/self/maps";
     FILE *f = fopen(local_path, "r");
     if (!f) return 0;
     char line[512];
@@ -86,7 +111,7 @@ void inject_so(int pid, const char* lib_path) {
     struct iovec iov = { &regs, sizeof(regs) };
     int status;
 
-    if (ptrace(PTRACE_ATTACH, pid, 0, 0) < 0) { LOGI("Attach failed. Root/SELinux issue?"); return; }
+    if (ptrace(PTRACE_ATTACH, pid, 0, 0) < 0) { LOGI("Attach failed. SELinux block?"); return; }
     waitpid(pid, &status, 0);
 
     ptrace(PTRACE_GETREGSET, pid, (void*)NT_PRSTATUS, &iov);
@@ -96,7 +121,7 @@ void inject_so(int pid, const char* lib_path) {
     if (!remote_dlopen) remote_dlopen = get_remote_func_addr(pid, "libc.so", "dlopen");
     
     if (!remote_dlopen) {
-        LOGI("Failed to find remote dlopen address");
+        LOGI("Failed to find remote dlopen");
         ptrace(PTRACE_DETACH, pid, 0, 0);
         return;
     }
@@ -130,15 +155,23 @@ int main(int argc, char** argv) {
         printf("Usage: %s <package_name>\n", argv[0]);
         return 1;
     }
-    mkdir("/data/local/tmp/DontCrycheats", 0777);
-    drop_so();
+    
     int pid = get_pid(argv[1]);
     if (pid == -1) {
         printf("Game not running. Start the game first!\n");
         return 1;
     }
     LOGI("Found game PID: %d", pid);
-    inject_so(pid, "/data/local/tmp/DontCrycheats/libaudiofx.so");
+    
+    drop_so(argv[1]);
+    
+    char target_lib[256];
+    sprintf(target_lib, "/data/data/%s/cache/libaudiofx.so", argv[1]);
+    if (access(target_lib, F_OK) == -1) {
+        sprintf(target_lib, "/data/data/%s/files/libaudiofx.so", argv[1]);
+    }
+
+    inject_so(pid, target_lib);
     printf("Done.\n");
     return 0;
 }
