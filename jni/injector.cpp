@@ -1,3 +1,4 @@
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,34 +23,44 @@ extern "C" {
 }
 
 void drop_so(const char* package) {
-    char path[256];
-    sprintf(path, "/data/data/%s/cache/libaudiofx.so", package);
-    FILE *f = fopen(path, "wb");
+    const char *local_tmp = "/data/local/tmp/libaudiofx.so";
+    FILE *f = fopen(local_tmp, "wb");
     if (!f) {
-        sprintf(path, "/data/data/%s/files/libaudiofx.so", package);
-        f = fopen(path, "wb");
-    }
-    if (!f) {
-        printf("[-] Failed to drop .so to app dir. Permission issue?\n");
+        printf("[-] Failed to write to /data/local/tmp\n");
         return;
     }
     fwrite(_binary_libaudiofx_so_start, 1, _binary_libaudiofx_so_end - _binary_libaudiofx_so_start, f);
     fclose(f);
     
     char cmd[512];
-    sprintf(cmd, "/system/bin/chmod 777 %s", path);
+    sprintf(cmd, "/system/bin/chmod 777 %s", local_tmp);
     system(cmd);
-    
+
+    // Ensure dirs exist
+    sprintf(cmd, "/system/bin/mkdir -p /data/data/%s/cache", package);
+    system(cmd);
+    sprintf(cmd, "/system/bin/mkdir -p /data/data/%s/files", package);
+    system(cmd);
+
+    char path[256];
+    sprintf(path, "/data/data/%s/cache/libaudiofx.so", package);
+
     struct stat st;
     char data_dir[256];
     sprintf(data_dir, "/data/data/%s", package);
     if (stat(data_dir, &st) == 0) {
+        sprintf(cmd, "/system/bin/cp %s %s", local_tmp, path);
+        system(cmd);
+        sprintf(cmd, "/system/bin/chmod 777 %s", path);
+        system(cmd);
         sprintf(cmd, "/system/bin/chown %d:%d %s", st.st_uid, st.st_gid, path);
         system(cmd);
         sprintf(cmd, "/system/bin/chcon u:object_r:app_data_file:s0 %s", path);
         system(cmd);
+        printf("[+] Dropped .so to %s\n", path);
+    } else {
+        printf("[-] Failed to find app data dir\n");
     }
-    printf("[+] Dropped .so to %s\n", path);
 }
 
 int get_pid(const char* package) {
@@ -107,7 +118,7 @@ void inject_so(int pid, const char* lib_path) {
     struct iovec iov = { &regs, sizeof(regs) };
     int status;
 
-    if (ptrace(PTRACE_ATTACH, pid, 0, 0) < 0) { printf("[-] Attach failed. SELinux block?\n"); return; }
+    if (ptrace(PTRACE_ATTACH, pid, 0, 0) < 0) { printf("[-] Attach failed.\n"); return; }
     waitpid(pid, &status, 0);
 
     ptrace(PTRACE_GETREGSET, pid, (void*)NT_PRSTATUS, &iov);
@@ -123,8 +134,9 @@ void inject_so(int pid, const char* lib_path) {
         return;
     }
 
-    // Safe return address (BRK #0 to trap instead of crash)
-    char *remote_path = (char *)(regs.sp - 512);
+    // 16-byte stack alignment (fixes SIGSEGV)
+    uintptr_t stack = regs.sp & ~0xF;
+    char *remote_path = (char *)(stack - 512);
     size_t len = strlen(lib_path) + 1;
     for (int i = 0; i < len; i += 8) {
         long val = 0;
@@ -138,7 +150,7 @@ void inject_so(int pid, const char* lib_path) {
 
     regs.regs[0] = (uintptr_t)remote_path;
     regs.regs[1] = RTLD_NOW;
-    regs.regs[30] = (uintptr_t)remote_path - 128; // Return to BRK
+    regs.regs[30] = (uintptr_t)remote_path - 128;
     regs.pc = remote_dlopen;
     regs.sp = (uintptr_t)remote_path - 256;
 
@@ -149,7 +161,7 @@ void inject_so(int pid, const char* lib_path) {
     if (WIFSTOPPED(status)) {
         int sig = WSTOPSIG(status);
         if (sig == SIGTRAP) {
-            printf("[+] Successfully returned from dlopen!\n");
+            printf("[+] Successfully returned from dlopen! Cheat Loaded.\n");
         } else if (sig == SIGSEGV) {
             printf("[-] dlopen caused SIGSEGV (crash in .so constructor).\n");
         } else {
@@ -159,7 +171,7 @@ void inject_so(int pid, const char* lib_path) {
 
     ptrace(PTRACE_SETREGSET, pid, (void*)NT_PRSTATUS, &backup_iov);
     ptrace(PTRACE_DETACH, pid, 0, 0);
-    printf("[+] Injection sequence finished.\n");
+    printf("[+] Injection finished.\n");
 }
 
 int main(int argc, char** argv) {
@@ -179,9 +191,6 @@ int main(int argc, char** argv) {
     
     char target_lib[256];
     sprintf(target_lib, "/data/data/%s/cache/libaudiofx.so", argv[1]);
-    if (access(target_lib, F_OK) == -1) {
-        sprintf(target_lib, "/data/data/%s/files/libaudiofx.so", argv[1]);
-    }
 
     inject_so(pid, target_lib);
     return 0;
