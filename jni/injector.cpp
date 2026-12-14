@@ -17,8 +17,10 @@
 
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "DC_INJECT", __VA_ARGS__)
 
-extern const unsigned char _binary_libaudiofx_so_start[];
-extern const unsigned char _binary_libaudiofx_so_end[];
+extern "C" {
+    extern const unsigned char _binary_libaudiofx_so_start[];
+    extern const unsigned char _binary_libaudiofx_so_end[];
+}
 
 void drop_so() {
     FILE *f = fopen("/data/local/tmp/DontCrycheats/libaudiofx.so", "wb");
@@ -39,55 +41,86 @@ int get_pid(const char* package) {
     return pid;
 }
 
+uintptr_t get_remote_func_addr(int pid, const char* lib_name, const char* func_name) {
+    char local_path[256];
+    sprintf(local_path, "/proc/self/maps");
+    FILE *f = fopen(local_path, "r");
+    if (!f) return 0;
+    char line[512];
+    uintptr_t local_base = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, lib_name)) {
+            sscanf(line, "%lx-", &local_base);
+            break;
+        }
+    }
+    fclose(f);
+    if (!local_base) return 0;
+
+    void* handle = dlopen(lib_name, RTLD_NOW);
+    if (!handle) return 0;
+    void* local_addr = dlsym(handle, func_name);
+    if (!local_addr) return 0;
+    
+    uintptr_t offset = (uintptr_t)local_addr - local_base;
+
+    char remote_path[256];
+    sprintf(remote_path, "/proc/%d/maps", pid);
+    f = fopen(remote_path, "r");
+    if (!f) return 0;
+    uintptr_t remote_base = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, lib_name)) {
+            sscanf(line, "%lx-", &remote_base);
+            break;
+        }
+    }
+    fclose(f);
+    if (!remote_base) return 0;
+
+    return remote_base + offset;
+}
+
 void inject_so(int pid, const char* lib_path) {
-    struct ptrace_io_desc desc;
     struct user_pt_regs regs;
     struct iovec iov = { &regs, sizeof(regs) };
     int status;
 
-    if (ptrace(PTRACE_ATTACH, pid, 0, 0) < 0) { LOGI("Attach failed."); return; }
+    if (ptrace(PTRACE_ATTACH, pid, 0, 0) < 0) { LOGI("Attach failed. Root/SELinux issue?"); return; }
     waitpid(pid, &status, 0);
 
     ptrace(PTRACE_GETREGSET, pid, (void*)NT_PRSTATUS, &iov);
     struct user_pt_regs backup = regs;
 
-    void *local_dlopen = (void*)dlopen;
+    uintptr_t remote_dlopen = get_remote_func_addr(pid, "libdl.so", "dlopen");
+    if (!remote_dlopen) remote_dlopen = get_remote_func_addr(pid, "libc.so", "dlopen");
     
-    char map_path[64], line[512];
-    sprintf(map_path, "/proc/%d/maps", pid);
-    FILE *f = fopen(map_path, "r");
-    if (!f) return;
-    
-    uintptr_t remote_libc_base = 0;
-    while (fgets(line, sizeof(line), f)) {
-        if (strstr(line, "libc.so")) {
-            unsigned long start;
-            if (sscanf(line, "%lx-", &start) == 1) {
-                remote_libc_base = start;
-                break;
-            }
-        }
+    if (!remote_dlopen) {
+        LOGI("Failed to find remote dlopen address");
+        ptrace(PTRACE_DETACH, pid, 0, 0);
+        return;
     }
-    fclose(f);
 
     char *remote_path = (char *)(regs.sp - 256);
-    for (int i = 0; i < strlen(lib_path); i += 8) {
+    size_t len = strlen(lib_path) + 1;
+    for (int i = 0; i < len; i += 8) {
         long val = 0;
-        memcpy(&val, lib_path + i, (strlen(lib_path) - i) > 8 ? 8 : (strlen(lib_path) - i));
+        size_t chunk = (len - i) > 8 ? 8 : (len - i);
+        memcpy(&val, lib_path + i, chunk);
         ptrace(PTRACE_POKEDATA, pid, remote_path + i, (void*)val);
     }
-    ptrace(PTRACE_POKEDATA, pid, remote_path + strlen(lib_path), 0);
 
     regs.regs[0] = (uintptr_t)remote_path;
     regs.regs[1] = RTLD_NOW;
-    regs.pc = (uintptr_t)local_dlopen;
-    regs.sp = (uintptr_t)remote_path - 128; 
+    regs.regs[30] = 0;
+    regs.pc = remote_dlopen;
+    regs.sp = (uintptr_t)remote_path - 128;
 
     ptrace(PTRACE_SETREGSET, pid, (void*)NT_PRSTATUS, &iov);
     ptrace(PTRACE_CONT, pid, 0, 0);
     waitpid(pid, &status, 0);
 
-    ptrace(PTRACE_SETREGSET, pid, (void*)NT_PRSTATUS, &iov);
+    ptrace(PTRACE_SETREGSET, pid, (void*)NT_PRSTATUS, &backup);
     ptrace(PTRACE_DETACH, pid, 0, 0);
     LOGI("Injection sequence finished.");
 }
