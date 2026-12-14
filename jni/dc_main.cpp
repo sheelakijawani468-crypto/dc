@@ -1,4 +1,4 @@
-// dc_main.cpp — DontCrycheats OXIDE arm64 (Fixed Crash + Cache Path)
+// dc_main.cpp — DontCrycheats OXIDE arm64 (merged + diagnostics)
 #include <android/log.h>
 #include <android/native_window.h>
 #include <dlfcn.h>
@@ -22,8 +22,8 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
-static const char* AIM_FLAG = "/data/data/com.catsbit.oxidesurvivalisland/cache/aim_on";
-static const char* ESP_FLAG = "/data/data/com.catsbit.oxidesurvivalisland/cache/esp_on";
+static const char* AIM_FLAG  = "/data/data/com.catsbit.oxidesurvivalisland/cache/aim_on";
+static const char* ESP_FLAG  = "/data/data/com.catsbit.oxidesurvivalisland/cache/esp_on";
 static const char* CONF_PATH = "/data/data/com.catsbit.oxidesurvivalisland/cache/offsets.conf";
 
 static bool file_exists(const char* p){ return access(p, F_OK) == 0; }
@@ -48,6 +48,21 @@ static uintptr_t find_module_base(const char* name){
     }
     fclose(f);
     return base;
+}
+
+static bool is_readable(uintptr_t addr, size_t len) {
+    FILE* f = fopen("/proc/self/maps", "r");
+    if (!f) return false;
+    char line[512];
+    bool ok = false;
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long start, end; char perms[8];
+        if (sscanf(line, "%lx-%lx %7s", &start, &end, perms) == 3) {
+            if (perms[0] == 'r' && addr >= start && addr + len <= end) { ok = true; break; }
+        }
+    }
+    fclose(f);
+    return ok;
 }
 
 static const Profile* g_prof = nullptr;
@@ -117,7 +132,7 @@ static void* img_of_assembly(const char* needle){
 static bool il2cpp_bootstrap(){
     if (g_ic.h) return true;
     g_ic.h = dlopen("libil2cpp.so", RTLD_NOW);
-    if (!g_ic.h) return false;
+    if (!g_ic.h){ LOGE("dlopen libil2cpp.so failed: %s", dlerror()); return false; }
     #define LD(n) g_ic.n = (decltype(g_ic.n))dlsym(g_ic.h, "il2cpp_" #n); \
         if(!g_ic.n) { LOGE("missing il2cpp_" #n); return false; }
     LD(domain_get) LD(domain_get_assemblies) LD(assembly_get_image)
@@ -130,17 +145,17 @@ static bool il2cpp_bootstrap(){
 
 static const Profile* detect_profile(){
     if (!g_il2cpp_base) g_il2cpp_base = find_module_base("libil2cpp.so");
-    if (!g_il2cpp_base) return nullptr;
+    if (!g_il2cpp_base) { LOGE("libil2cpp base not found"); return nullptr; }
     const Profile* cands[2] = { &PROFILE_RELEASE, &PROFILE_BETA };
     for (const Profile* p : cands){
-        void** slot = (void**)(g_il2cpp_base + p->playerTypeInfo);
-        void* klass = *slot;
-        if (!klass) continue;
-        uintptr_t kp = (uintptr_t)klass;
-        if (kp < 0x1000) continue;
+        uintptr_t slot_addr = g_il2cpp_base + p->playerTypeInfo;
+        if (!is_readable(slot_addr, 8)) { LOGE("slot not readable for %s", p->tag); continue; }
+        void* klass = *(void**)slot_addr;
+        if (!klass) { LOGI("profile %s: slot null", p->tag); continue; }
+        if (!is_readable((uintptr_t)klass + 0x10, 8)) { LOGI("profile %s: klass %p unreadable", p->tag, klass); continue; }
         const char* nm = *(const char**)((uintptr_t)klass + 0x10);
-        if (!nm) continue;
-        if (strncmp(nm, p->playerClassName, 12) == 0){
+        LOGI("profile %s: klass=%p name=%s", p->tag, klass, nm ? nm : "(null)");
+        if (nm && strncmp(nm, p->playerClassName, 12) == 0){
             LOGI("detected profile %s", p->tag);
             return p;
         }
@@ -182,9 +197,7 @@ static bool resolve_all(){
         g_playerClass = *(void**)(g_il2cpp_base + g_prof->playerTypeInfo);
         if (!g_playerClass) return false;
         g_staticFields = *(void**)((uintptr_t)g_playerClass + g_prof->staticFields);
-        if (!g_staticFields){
-            return false;
-        }
+        if (!g_staticFields) return false;
         LOGI("resolved: playerClass=%p staticFields=%p", g_playerClass, g_staticFields);
     }
     if (!g_uc.getPositionM){
@@ -297,7 +310,7 @@ static void* local_look_ctrl(void* localPlayer){
 }
 
 static GLuint g_prog = 0, g_vbo = 0;
-static GLint  g_locColor = -1, g_locPos = -1;
+static GLint  g_locColor = -1;
 static const char* VS = "attribute vec2 a; void main(){ gl_Position = vec4(a, 0.0, 1.0); }";
 static const char* FS = "precision mediump float; uniform vec4 u_color; void main(){ gl_FragColor = u_color; }";
 
@@ -522,11 +535,13 @@ static void* alloc_exec(size_t n){
 static bool install_hook(Hook& h, void* target, void* fn){
     h.target = target;
     unsigned char* t = (unsigned char*)target;
-    if (mprotect((void*)((uintptr_t)target & ~0xFFF), 0x2000, PROT_READ|PROT_WRITE|PROT_EXEC) != 0) return false;
+    if (mprotect((void*)((uintptr_t)target & ~0xFFF), 0x2000, PROT_READ|PROT_WRITE|PROT_EXEC) != 0){
+        LOGE("install_hook mprotect failed"); return false;
+    }
     unsigned char backup[16];
     memcpy(backup, t, 16);
     unsigned char* tr = (unsigned char*)alloc_exec(64);
-    if (!tr) return false;
+    if (!tr){ LOGE("install_hook alloc failed"); return false; }
     memcpy(tr, backup, 16);
     tr[16] = 0x50; tr[17] = 0x00; tr[18] = 0x00; tr[19] = 0x58;
     tr[20] = 0x00; tr[21] = 0x02; tr[22] = 0x1F; tr[23] = 0xD6;
@@ -547,11 +562,13 @@ static bool install_hook(Hook& h, void* target, void* fn){
 typedef EGLBoolean (*fn_swap)(EGLDisplay, EGLSurface);
 static fn_swap g_real_swap = nullptr;
 static Hook g_swapHook;
+static bool g_logged_frame = false;
 
 static void on_frame(EGLDisplay dpy, EGLSurface surf){
+    if (!g_logged_frame){ LOGI("on_frame FIRED - hook working"); g_logged_frame = true; }
     if (!g_resolved){
         if (!il2cpp_bootstrap()) return;
-                if (!resolve_all()) return;
+        if (!resolve_all()) return;
     }
     if (g_w == 0 || g_h == 0){
         EGLint w = 0, h = 0;
@@ -593,5 +610,8 @@ static void on_load(){
         void* swap = dlsym(egl, "eglSwapBuffers");
         g_real_swap = (fn_swap)swap;
         if (swap) install_hook(g_swapHook, swap, (void*)hook_swap);
+        else LOGE("eglSwapBuffers symbol not found");
+    } else {
+        LOGE("libEGL.so dlopen failed");
     }
 }
