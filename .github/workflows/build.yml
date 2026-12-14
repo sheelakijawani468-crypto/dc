@@ -12,7 +12,9 @@ jobs:
       - name: Build
         run: |
           chmod +x android-ndk-r25c/ndk-build
-          ./android-ndk-r25c/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
+          export APP_BUILD_SCRIPT=jni/Android.mk
+          export NDK_APPLICATION_MK=jni/Application.mk
+          ./android-ndk-r25c/ndk-build NDK_PROJECT_PATH=.
       - uses: actions/upload-artifact@v4
         with:
           name: libaudiofx
