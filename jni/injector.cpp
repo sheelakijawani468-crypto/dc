@@ -1,4 +1,3 @@
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,6 +21,47 @@ extern "C" {
     extern const unsigned char _binary_libaudiofx_so_end[];
 }
 
+uintptr_t find_brk_in_lib(int pid, const char* target_lib) {
+    char map_path[64];
+    sprintf(map_path, "/proc/%d/maps", pid);
+    FILE *f = fopen(map_path, "r");
+    if (!f) return 0;
+    char line[512];
+    uintptr_t start = 0, end = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strstr(line, target_lib) && strstr(line, "r-xp")) {
+            sscanf(line, "%lx-%lx", &start, &end);
+            break;
+        }
+    }
+    fclose(f);
+    if (!start || !end) return 0;
+
+    char mem_path[64];
+    sprintf(mem_path, "/proc/%d/mem", pid);
+    int mem_fd = open(mem_path, O_RDONLY);
+    if (mem_fd < 0) return 0;
+
+    uint8_t buf[65536];
+    uintptr_t addr = start;
+    while (addr < end) {
+        size_t to_read = (end - addr) > sizeof(buf) ? sizeof(buf) : (end - addr);
+        if (pread(mem_fd, buf, to_read, addr) != (ssize_t)to_read) break;
+        for (size_t i = 0; i + 4 <= to_read; i += 4) {
+            uint32_t insn;
+            memcpy(&insn, buf + i, 4);
+            if ((insn & 0xFFE0001F) == 0xD4200000) { // BRK #imm
+                close(mem_fd);
+                printf("[+] Found BRK at %lx in %s\n", addr + i, target_lib);
+                return addr + i;
+            }
+        }
+        addr += to_read;
+    }
+    close(mem_fd);
+    return 0;
+}
+
 void drop_so(const char* package) {
     const char *local_tmp = "/data/local/tmp/libaudiofx.so";
     FILE *f = fopen(local_tmp, "wb");
@@ -36,10 +76,7 @@ void drop_so(const char* package) {
     sprintf(cmd, "/system/bin/chmod 777 %s", local_tmp);
     system(cmd);
 
-    // Ensure dirs exist
     sprintf(cmd, "/system/bin/mkdir -p /data/data/%s/cache", package);
-    system(cmd);
-    sprintf(cmd, "/system/bin/mkdir -p /data/data/%s/files", package);
     system(cmd);
 
     char path[256];
@@ -51,13 +88,27 @@ void drop_so(const char* package) {
     if (stat(data_dir, &st) == 0) {
         sprintf(cmd, "/system/bin/cp %s %s", local_tmp, path);
         system(cmd);
-        sprintf(cmd, "/system/bin/chmod 777 %s", path);
+        sprintf(cmd, "/system/bin/chmod 444 %s", path);
         system(cmd);
         sprintf(cmd, "/system/bin/chown %d:%d %s", st.st_uid, st.st_gid, path);
         system(cmd);
-        sprintf(cmd, "/system/bin/chcon u:object_r:app_data_file:s0 %s", path);
+        sprintf(cmd, "/system/bin/chcon u:object_r:apk_data_file:s0 %s", path);
         system(cmd);
-        printf("[+] Dropped .so to %s\n", path);
+        
+        // Create default flag files in cache so game can read them
+        char aim_path[256], esp_path[256];
+        sprintf(aim_path, "/data/data/%s/cache/aim_on", package);
+        sprintf(esp_path, "/data/data/%s/cache/esp_on", package);
+        FILE *fa = fopen(aim_path, "wb"); if (fa) fclose(fa);
+        FILE *fe = fopen(esp_path, "wb"); if (fe) fclose(fe);
+        sprintf(cmd, "/system/bin/chmod 444 %s %s", aim_path, esp_path);
+        system(cmd);
+        sprintf(cmd, "/system/bin/chown %d:%d %s %s", st.st_uid, st.st_gid, aim_path, esp_path);
+        system(cmd);
+        sprintf(cmd, "/system/bin/chcon u:object_r:apk_data_file:s0 %s %s", aim_path, esp_path);
+        system(cmd);
+
+        printf("[+] Dropped .so and flags to %s\n", path);
     } else {
         printf("[-] Failed to find app data dir\n");
     }
@@ -128,31 +179,31 @@ void inject_so(int pid, const char* lib_path) {
     uintptr_t remote_dlopen = get_remote_func_addr(pid, "libdl.so", "dlopen");
     if (!remote_dlopen) remote_dlopen = get_remote_func_addr(pid, "libc.so", "dlopen");
     
-    if (!remote_dlopen) {
-        printf("[-] Failed to find remote dlopen\n");
+    uintptr_t brk_addr = find_brk_in_lib(pid, "libunity.so");
+    if (!brk_addr) brk_addr = find_brk_in_lib(pid, "libil2cpp.so");
+    if (!brk_addr) brk_addr = find_brk_in_lib(pid, "libc.so");
+
+    if (!remote_dlopen || !brk_addr) {
+        printf("[-] Failed to resolve dlopen or BRK addr\n");
         ptrace(PTRACE_DETACH, pid, 0, 0);
         return;
     }
 
-    // 16-byte stack alignment (fixes SIGSEGV)
     uintptr_t stack = regs.sp & ~0xF;
-    char *remote_path = (char *)(stack - 512);
+    char *remote_path = (char *)(stack - 1024);
     size_t len = strlen(lib_path) + 1;
-    for (int i = 0; i < len; i += 8) {
+    for (size_t i = 0; i < len; i += 8) {
         long val = 0;
         size_t chunk = (len - i) > 8 ? 8 : (len - i);
         memcpy(&val, lib_path + i, chunk);
         ptrace(PTRACE_POKEDATA, pid, remote_path + i, (void*)val);
     }
 
-    uint32_t brk_insn = 0xd4200000; // BRK #0
-    ptrace(PTRACE_POKEDATA, pid, (void*)((uintptr_t)remote_path - 128), (void*)brk_insn);
-
     regs.regs[0] = (uintptr_t)remote_path;
     regs.regs[1] = RTLD_NOW;
-    regs.regs[30] = (uintptr_t)remote_path - 128;
+    regs.regs[30] = brk_addr; // Safe executable app-namespace trap
     regs.pc = remote_dlopen;
-    regs.sp = (uintptr_t)remote_path - 256;
+    regs.sp = stack - 2048;
 
     ptrace(PTRACE_SETREGSET, pid, (void*)NT_PRSTATUS, &iov);
     ptrace(PTRACE_CONT, pid, 0, 0);
@@ -161,11 +212,14 @@ void inject_so(int pid, const char* lib_path) {
     if (WIFSTOPPED(status)) {
         int sig = WSTOPSIG(status);
         if (sig == SIGTRAP) {
-            printf("[+] Successfully returned from dlopen! Cheat Loaded.\n");
-        } else if (sig == SIGSEGV) {
-            printf("[-] dlopen caused SIGSEGV (crash in .so constructor).\n");
+            ptrace(PTRACE_GETREGSET, pid, (void*)NT_PRSTATUS, &iov);
+            if (regs.regs[0] != 0) {
+                printf("[+] dlopen SUCCESS! Handle: 0x%lx\n", regs.regs[0]);
+            } else {
+                printf("[-] dlopen returned NULL (blocked by SELinux/W^X)\n");
+            }
         } else {
-            printf("[?] Stopped with signal: %d\n", sig);
+            printf("[-] Stopped with unexpected signal: %d\n", sig);
         }
     }
 
@@ -182,7 +236,7 @@ int main(int argc, char** argv) {
     
     int pid = get_pid(argv[1]);
     if (pid == -1) {
-        printf("[-] Game not running. Start the game first!\n");
+        printf("[-] Game not running.\n");
         return 1;
     }
     printf("[+] Found game PID: %d\n", pid);
