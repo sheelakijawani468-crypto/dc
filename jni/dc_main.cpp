@@ -1,4 +1,4 @@
-// dc_main.cpp — DontCrycheats OXIDE arm64 (Fixed Crash)
+// dc_main.cpp — DontCrycheats OXIDE arm64 (Fixed Crash + Cache Path)
 #include <android/log.h>
 #include <android/native_window.h>
 #include <dlfcn.h>
@@ -22,8 +22,10 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
 
-static const char* AIM_FLAG = "/data/local/tmp/DontCrycheats/aim_on";
-static const char* ESP_FLAG = "/data/local/tmp/DontCrycheats/esp_on";
+static const char* AIM_FLAG = "/data/data/com.catsbit.oxidesurvivalisland/cache/aim_on";
+static const char* ESP_FLAG = "/data/data/com.catsbit.oxidesurvivalisland/cache/esp_on";
+static const char* CONF_PATH = "/data/data/com.catsbit.oxidesurvivalisland/cache/offsets.conf";
+
 static bool file_exists(const char* p){ return access(p, F_OK) == 0; }
 
 struct V3 { float x,y,z; };
@@ -88,7 +90,7 @@ static float g_esp_color[4] = {1.0f, 0.15f, 0.15f, 1.0f};
 static float g_head_color[4] = {0.15f, 1.0f, 0.15f, 1.0f};
 
 static void load_cfg(){
-    FILE* f = fopen("/data/local/tmp/DontCrycheats/offsets.conf", "r");
+    FILE* f = fopen(CONF_PATH, "r");
     if (!f) return;
     char l[256];
     while (fgets(l, sizeof(l), f)){
@@ -549,48 +551,4 @@ static Hook g_swapHook;
 static void on_frame(EGLDisplay dpy, EGLSurface surf){
     if (!g_resolved){
         if (!il2cpp_bootstrap()) return;
-        if (!resolve_all()) return;
-    }
-    if (g_w == 0 || g_h == 0){
-        EGLint w = 0, h = 0;
-                
-        eglQuerySurface(dpy, surf, EGL_WIDTH, &w);
-        eglQuerySurface(dpy, surf, EGL_HEIGHT, &h);
-        g_w = w; g_h = h;
-    }
-    g_aim = file_exists(AIM_FLAG);
-    g_esp = file_exists(ESP_FLAG);
-    void* cam = invoke_camera_main();
-    if (!cam) return;
-    void* local = nullptr;
-    for_each_player([&](void* p){ if (is_local(p)) local = p; });
-    GLState st;
-    if (g_esp){
-        st = save_gl();
-        gl_overlay_init();
-        glEnable(GL_BLEND);
-        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-        glDisable(GL_DEPTH_TEST);
-        glDisable(GL_CULL_FACE);
-        render_esp_frame(cam, local);
-        restore_gl(st);
-    }
-    if (g_aim && local) run_aimbot(cam, local);
-}
-
-static EGLBoolean hook_swap(EGLDisplay dpy, EGLSurface surf){
-    if (g_real_swap) on_frame(dpy, surf);
-    return g_real_swap(dpy, surf);
-}
-
-__attribute__((constructor))
-static void on_load(){
-    load_cfg();
-    LOGI("loaded. Waiting for game...");
-    void* egl = dlopen("libEGL.so", RTLD_NOW);
-    if (egl){
-        void* swap = dlsym(egl, "eglSwapBuffers");
-        g_real_swap = (fn_swap)swap;
-        if (swap) install_hook(g_swapHook, swap, (void*)hook_swap);
-    }
-}
+        if (!re
