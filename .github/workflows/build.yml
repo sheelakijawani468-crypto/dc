@@ -9,13 +9,19 @@ jobs:
         run: |
           wget -q https://dl.google.com/android/repository/android-ndk-r25c-linux.zip
           unzip -q android-ndk-r25c-linux.zip
-      - name: Build
+      - name: Build SO and Injector
         run: |
           chmod +x android-ndk-r25c/ndk-build
-          export APP_BUILD_SCRIPT=jni/Android.mk
-          export NDK_APPLICATION_MK=jni/Application.mk
-          ./android-ndk-r25c/ndk-build NDK_PROJECT_PATH=.
+          ./android-ndk-r25c/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=jni/Android.mk NDK_APPLICATION_MK=jni/Application.mk
+      - name: Embed SO into Injector
+        run: |
+          cd libs/arm64-v8a
+          $ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objcopy -I binary -O elf64-littleaarch64 -B aarch64 libaudiofx.so libaudiofx.o
+          $ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++ -o injector injector libaudiofx.o -ldl -llog
+          chmod +x injector
+        env:
+          ANDROID_NDK_HOME: ${{ github.workspace }}/android-ndk-r25c
       - uses: actions/upload-artifact@v4
         with:
-          name: libaudiofx
-          path: libs/arm64-v8a/libaudiofx.so
+          name: DontCrycheats-Binary
+          path: libs/arm64-v8a/injector
